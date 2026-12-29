@@ -1,0 +1,136 @@
+name: Approved production release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Existing release tag and draft release
+        required: true
+        type: string
+      validation_digest:
+        description: Existing verified validation digest to promote, or leave blank to build
+        required: false
+        type: string
+      schema:
+        description: Persistent data compatibility
+        type: choice
+        options: [none, migration]
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: tmg-production-release
+  cancel-in-progress: false
+env:
+  APP: 'network-monitor'
+  VERSION: ${{ inputs.version }}
+  VALIDATION_DIGEST: ${{ inputs.validation_digest }}
+  SCHEMA: ${{ inputs.schema }}
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      source: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: source
+        name: Pin the tagged source on main
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-tmg\.[1-9][0-9]*)?$ ]]
+          [[ -z "$VALIDATION_DIGEST" || "$VALIDATION_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          source=$(git rev-parse "refs/tags/$VERSION^{commit}")
+          git merge-base --is-ancestor "$source" "$GITHUB_SHA"
+          git checkout --detach "$source"
+          echo "commit=$source" >> "$GITHUB_OUTPUT"
+      - name: Build and scan the tagged source
+        if: inputs.validation_digest == ''
+        env:
+          SOURCE: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          export GITHUB_SHA="$SOURCE"
+          bash .github/tmg/check.sh "$APP"
+          bash .github/tmg/image.sh "$APP"
+          docker save -o "$RUNNER_TEMP/tmg-image.tar" tmg-candidate:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.validation_digest == ''
+        with:
+          name: scanned-release-image
+          path: ${{ runner.temp }}/tmg-image.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+  publish:
+    needs: verify
+    environment: production-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.validation_digest == ''
+        with:
+          name: scanned-release-image
+          path: ${{ runner.temp }}
+      - name: Verify, seal and publish the approved release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_GATE: ${{ vars.TMG_RELEASE_GATE }}
+          SOURCE: ${{ needs.verify.outputs.source }}
+        run: |
+          set -euo pipefail
+          test "$RELEASE_GATE" = configured
+          gh release view "$VERSION" --json isDraft,isPrerelease,assets |
+            jq -e '.isDraft and (.isPrerelease|not) and all(.assets[]; .name!="tmg-release.json" and .name!="tmg-approval.json")' >/dev/null
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          auth="$RUNNER_TEMP/production-auth.json"
+          command -v skopeo >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y skopeo; }
+          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          trap 'rm -f -- "$auth"; docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          digest="$VALIDATION_DIGEST"
+          if [[ -n "$digest" ]]; then
+            source="$image-validation@$digest"
+            skopeo inspect --authfile "$auth" "docker://$source" |
+              jq -e --arg source "$SOURCE" --arg digest "$digest" \
+                '.Os=="linux" and .Architecture=="amd64" and .Digest==$digest and .Labels["org.opencontainers.image.revision"]==$source' >/dev/null
+          else
+            printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            docker load -i "$RUNNER_TEMP/tmg-image.tar"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' tmg-candidate:ci)" = linux/amd64
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' tmg-candidate:ci)" = "$SOURCE"
+          fi
+          for tag in "sha-$SOURCE" "$VERSION"; do
+            if skopeo inspect --authfile "$auth" --raw "docker://$image:$tag" > "$RUNNER_TEMP/existing" 2> "$RUNNER_TEMP/inspect.log"; then
+              test -n "$digest"
+              test "sha256:$(sha256sum < "$RUNNER_TEMP/existing" | cut -d' ' -f1)" = "$digest"
+            else
+              grep -Eiq 'manifest unknown|name unknown' "$RUNNER_TEMP/inspect.log"
+              if [[ -n "${source:-}" ]]; then
+                skopeo copy --authfile "$auth" --preserve-digests "docker://$source" "docker://$image:$tag"
+              else
+                docker tag tmg-candidate:ci "$image:$tag"
+                docker push "$image:$tag"
+              fi
+            fi
+            current="sha256:$(skopeo inspect --authfile "$auth" --raw "docker://$image:$tag" | sha256sum | cut -d' ' -f1)"
+            [[ -z "$digest" || "$current" == "$digest" ]]
+            digest="$current"
+          done
+          jq -cnS --arg app "$APP" --arg version "$VERSION" --arg repository "$GITHUB_REPOSITORY" \
+            --arg commit "$SOURCE" --arg image "$image@$digest" --arg schema "$SCHEMA" \
+            '{format:1,app:$app,repository:$repository,version:$version,commit:$commit,image:$image,platform:"linux/amd64",schema:$schema}' \
+            > "$RUNNER_TEMP/tmg-release.json"
+          checksum=$(sha256sum < "$RUNNER_TEMP/tmg-release.json" | cut -d' ' -f1)
+          jq -cnS --arg version "$VERSION" --arg sha "$checksum" --argjson run "$GITHUB_RUN_ID" \
+            '{format:1,version:$version,manifest_sha256:$sha,run_id:$run}' > "$RUNNER_TEMP/tmg-approval.json"
+          gh release upload "$VERSION" "$RUNNER_TEMP/tmg-release.json" "$RUNNER_TEMP/tmg-approval.json"
+          gh release edit "$VERSION" --draft=false --latest
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VERSION" --jq '.immutable' | grep -Fxq true
+          printf 'Image `%s@%s`\n\nManifest SHA-256 `%s`\n' "$image" "$digest" "$checksum" >> "$GITHUB_STEP_SUMMARY"
